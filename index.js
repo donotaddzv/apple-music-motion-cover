@@ -101,6 +101,34 @@
     return { bg, c1, c2, c3, c4 };
   }
 
+  function isAppleWebKit() {
+    if (typeof navigator === 'undefined') return false;
+    const ua = navigator.userAgent || '';
+    const isIOS =
+      /iPad|iPhone|iPod/i.test(ua) ||
+      (navigator.platform === 'MacIntel' && typeof navigator.maxTouchPoints === 'number' && navigator.maxTouchPoints > 1);
+    const isMacSafari = /Macintosh/i.test(ua) && /Safari/i.test(ua) && !/Chrome|Chromium|Edg|Android/i.test(ua);
+    return isIOS || isMacSafari;
+  }
+
+  function createLoopingVideo(className) {
+    const video = document.createElement('video');
+    if (className) video.className = className;
+    video.muted = true;
+    video.defaultMuted = true;
+    video.loop = true;
+    video.playsInline = true;
+    video.autoplay = true;
+    video.preload = 'auto';
+    video.setAttribute('muted', '');
+    video.setAttribute('autoplay', '');
+    video.setAttribute('loop', '');
+    video.setAttribute('playsinline', '');
+    video.setAttribute('webkit-playsinline', '');
+    video.setAttribute('aria-hidden', 'true');
+    return video;
+  }
+
   function isAllowedAppleUrl(rawUrl) {
     if (!rawUrl || typeof rawUrl !== 'string') return false;
     try {
@@ -1229,15 +1257,7 @@
       if (!streamUrl || !isAllowedAppleUrl(streamUrl)) return;
 
       const abort = new AbortController();
-      const video = document.createElement('video');
-      video.muted = true;
-      video.defaultMuted = true;
-      video.loop = true;
-      video.playsInline = true;
-      video.autoplay = true;
-      video.preload = 'auto';
-      video.setAttribute('muted', '');
-      video.setAttribute('playsinline', '');
+      const video = createLoopingVideo('');
 
       const st = { abort, cleanup: null, video };
       this._previewState = st;
@@ -1825,6 +1845,10 @@
           if (playerBarArt) {
             targets.push({ host: playerBarArt, key: trackKey, meta: trackMeta, variant: 'square' });
           }
+          const mobileMiniCover = document.querySelector('.mini-cover');
+          if (mobileMiniCover) {
+            targets.push({ host: mobileMiniCover, key: trackKey, meta: trackMeta, variant: 'square' });
+          }
         }
       }
 
@@ -1915,10 +1939,11 @@
       const pref = this._settings.fullscreenBackdrop || 'auto';
       if (pref === 'off' || !this._settings.enabled || !this._settings.surfaces?.fullscreen) return 'off';
 
-      const reduced =
-        fsEl.classList.contains('reduced-effects-player') ||
-        (typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
-      if (reduced) return 'palette';
+      // Respect OS-level prefers-reduced-motion, but do NOT disable video on Audion's
+      // .reduced-effects-player (which defaults on for iOS WKWebView due to 4-core clamping).
+      const reducedMotion =
+        typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      if (reducedMotion) return 'palette';
 
       const inLyricsOrCompact =
         isMobile &&
@@ -1947,8 +1972,9 @@
         return;
       }
 
-      const isMobile = fsEl.classList.contains('mobile-mode');
-      const rootEl = isMobile ? fsEl.querySelector('.mobile-player-container') : fsEl;
+      const mobileContainer = fsEl.querySelector('.mobile-player-container');
+      const isMobile = fsEl.classList.contains('mobile-mode') || Boolean(mobileContainer);
+      const rootEl = isMobile ? mobileContainer : fsEl;
       if (!rootEl) {
         this._clearFullscreenBackdrop();
         return;
@@ -2053,17 +2079,7 @@
         return;
       }
 
-      const video = document.createElement('video');
-      video.className = effectiveMode === 'fullbleed' ? 'am-fs-tall-video' : 'am-fs-bg-video';
-      video.muted = true;
-      video.defaultMuted = true;
-      video.loop = true;
-      video.playsInline = true;
-      video.autoplay = true;
-      video.preload = 'auto';
-      video.setAttribute('muted', '');
-      video.setAttribute('playsinline', '');
-      video.setAttribute('aria-hidden', 'true');
+      const video = createLoopingVideo(effectiveMode === 'fullbleed' ? 'am-fs-tall-video' : 'am-fs-bg-video');
 
       const reveal = () => {
         if (this._fsBackdrop !== state || abort.signal.aborted) return;
@@ -2200,17 +2216,7 @@
       const streamUrl = target.variant === 'tall' ? artwork.tall || artwork.square : artwork.square || artwork.tall;
       if (!streamUrl || !isAllowedAppleUrl(streamUrl)) return;
 
-      const video = document.createElement('video');
-      video.className = VIDEO_CLASS;
-      video.muted = true;
-      video.defaultMuted = true;
-      video.loop = true;
-      video.playsInline = true;
-      video.autoplay = true;
-      video.preload = 'auto';
-      video.setAttribute('muted', '');
-      video.setAttribute('playsinline', '');
-      video.setAttribute('aria-hidden', 'true');
+      const video = createLoopingVideo(VIDEO_CLASS);
 
       const reveal = () => {
         if (abort.signal.aborted || this._overlays.get(target.host) !== state) return;
@@ -2501,8 +2507,42 @@
     },
 
     async _playHlsOnVideo(video, m3u8Url, signal, onFatalError) {
-      // Always resolve master + media .m3u8 to a direct H.264 SDR .mp4 URL first.
-      // Direct .mp4 plays natively across WebView2, WebKit, and Android without HLS quirks.
+      // On iOS / macOS WebKit (AVFoundation), native HLS (.m3u8) plays Apple's hlsf streams
+      // reliably in hardware, whereas raw fragmented hlsf .mp4 can fail or hang.
+      const canNativeHls = video.canPlayType('application/vnd.apple.mpegurl');
+      if (isAppleWebKit() && (canNativeHls === 'probably' || canNativeHls === 'maybe')) {
+        let fallbackCleanup = null;
+        let triedMp4Fallback = false;
+
+        const onNativeError = async () => {
+          if (signal.aborted) return;
+          if (!triedMp4Fallback) {
+            triedMp4Fallback = true;
+            console.warn(`[${PLUGIN_ID}] Native WebKit HLS failed (code=${video.error?.code}), falling back to direct MP4`);
+            try {
+              const resolved = await this._resolveStreamMedia(m3u8Url, signal);
+              if (signal.aborted) return;
+              if (resolved.mp4Url) {
+                video.src = resolved.mp4Url;
+                video.load();
+                return;
+              }
+            } catch (err) {
+              console.warn(`[${PLUGIN_ID}] MP4 fallback after native HLS failed:`, err);
+            }
+          }
+          if (typeof onFatalError === 'function') onFatalError();
+        };
+
+        video.addEventListener('error', onNativeError);
+        video.src = m3u8Url;
+        return () => {
+          video.removeEventListener('error', onNativeError);
+          if (fallbackCleanup) fallbackCleanup();
+        };
+      }
+
+      // On Chromium / WebView2 / Android, resolve master + media .m3u8 to a direct H.264 SDR .mp4 URL.
       const resolved = await this._resolveStreamMedia(m3u8Url, signal);
       if (signal.aborted) throw new Error('aborted');
 
