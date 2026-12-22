@@ -6,6 +6,7 @@
   "description": "Fetches and plays animated video album covers from Apple Music across the player bar, fullscreen player, and album detail views.",
   "type": "js",
   "entry": "index.js",
+  "icon": "Apple_Music_Icon_(iOS_27).png",
   "permissions": ["player:read", "network:fetch", "storage:local", "ui:inject"],
   "ui_slots": ["playerbar:menu"],
   "category": "appearance",
